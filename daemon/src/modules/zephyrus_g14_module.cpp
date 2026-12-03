@@ -1,6 +1,7 @@
 #include "zephyrus_g14_module.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -42,15 +43,45 @@ double readLongFile(const fs::path &p) {
     try { return std::stod(s); } catch (...) { return 0.0; }
 }
 
-nlohmann::json curveToJson(const FanCurveState &c) {
-    nlohmann::json pts = nlohmann::json::array();
-    for (const auto &pt : c.points) {
-        pts.push_back(nlohmann::json::array({pt.tempC, pt.speedPct}));
+nlohmann::json pointsToJson(const std::array<FanCurvePoint, 8> &pts) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto &pt : pts) {
+        arr.push_back(nlohmann::json::array({pt.tempC, pt.speedPct}));
     }
+    return arr;
+}
+
+nlohmann::json curveToJson(const FanCurveState &c) {
     return {
         {"enabled", c.enabled},
-        {"points", pts}
+        {"points", pointsToJson(c.points)}
     };
+}
+
+bool jsonToPoints(const nlohmann::json &arr, std::array<FanCurvePoint, 8> &out) {
+    if (!arr.is_array() || arr.size() != 8) return false;
+    for (size_t i = 0; i < 8; ++i) {
+        if (!arr[i].is_array() || arr[i].size() < 2) return false;
+        out[i].tempC = std::clamp(arr[i][0].get<int>(), 20, 100);
+        out[i].speedPct = std::clamp(arr[i][1].get<int>(), 0, 100);
+    }
+    return true;
+}
+
+bool builtinFanPreset(const std::string &name, std::array<FanCurvePoint, 8> &out) {
+    if (name == "quiet") {
+        out = {{{30, 0}, {45, 10}, {55, 20}, {65, 30}, {75, 45}, {85, 60}, {92, 75}, {98, 90}}};
+        return true;
+    }
+    if (name == "balanced") {
+        out = {{{30, 0}, {45, 15}, {55, 30}, {65, 45}, {75, 60}, {85, 75}, {92, 90}, {98, 100}}};
+        return true;
+    }
+    if (name == "aggressive") {
+        out = {{{30, 20}, {42, 35}, {52, 50}, {62, 65}, {72, 80}, {82, 92}, {90, 100}, {98, 100}}};
+        return true;
+    }
+    return false;
 }
 
 bool parseBlock(const std::string &out, const std::string &fanName, FanCurveState &dst) {
@@ -81,7 +112,29 @@ bool parseBlock(const std::string &out, const std::string &fanName, FanCurveStat
     return true;
 }
 
+std::pair<int, int> readLiveFanRpms() {
+    std::error_code ec;
+    for (const auto &entry : fs::directory_iterator("/sys/class/hwmon", ec)) {
+        if (readFileTrim(entry.path() / "name") == "asus") {
+            int f1 = static_cast<int>(readLongFile(entry.path() / "fan1_input"));
+            int f2 = static_cast<int>(readLongFile(entry.path() / "fan2_input"));
+            return {f1, f2};
+        }
+    }
+    return {0, 0};
+}
+
 } // namespace
+
+ZephyrusG14Module::~ZephyrusG14Module() {
+    shutdown();
+}
+
+void ZephyrusG14Module::shutdown() {
+    if (calibThread_.joinable()) {
+        calibThread_.join();
+    }
+}
 
 std::string ZephyrusG14Module::profileToAsusArg(const std::string &p) const {
     if (p == "silent" || p == "quiet") return "Quiet";
@@ -89,10 +142,55 @@ std::string ZephyrusG14Module::profileToAsusArg(const std::string &p) const {
     return "Balanced";
 }
 
+void ZephyrusG14Module::loadConfig() {
+    nlohmann::json j;
+    if (!store_ || !store_->load("laptop.json", j)) return;
+
+    activeFanPreset_ = j.value("activeFanPreset", std::string("balanced"));
+
+    if (j.contains("calibration") && j["calibration"].is_object()) {
+        const auto &c = j["calibration"];
+        calib_.calibrated = c.value("calibrated", false);
+        calib_.cpuMinRpm = c.value("cpuMinRpm", 0);
+        calib_.cpuMaxRpm = c.value("cpuMaxRpm", 6500);
+        calib_.gpuMinRpm = c.value("gpuMinRpm", 0);
+        calib_.gpuMaxRpm = c.value("gpuMaxRpm", 6500);
+    }
+
+    if (j.contains("customFanPresets") && j["customFanPresets"].is_object()) {
+        for (auto it = j["customFanPresets"].begin(); it != j["customFanPresets"].end(); ++it) {
+            std::array<FanCurvePoint, 8> pts;
+            if (jsonToPoints(it.value(), pts)) {
+                customFanPresets_[it.key()] = pts;
+            }
+        }
+    }
+}
+
+void ZephyrusG14Module::saveConfig() const {
+    if (!store_) return;
+    nlohmann::json customs = nlohmann::json::object();
+    for (const auto &kv : customFanPresets_) {
+        customs[kv.first] = pointsToJson(kv.second);
+    }
+    store_->saveAtomic("laptop.json", {
+        {"activeFanPreset", activeFanPreset_},
+        {"calibration", {
+            {"calibrated", calib_.calibrated},
+            {"cpuMinRpm", calib_.cpuMinRpm},
+            {"cpuMaxRpm", calib_.cpuMaxRpm},
+            {"gpuMinRpm", calib_.gpuMinRpm},
+            {"gpuMaxRpm", calib_.gpuMaxRpm}
+        }},
+        {"customFanPresets", customs}
+    });
+}
+
 void ZephyrusG14Module::initialize(const std::string &configDir, EventEmitFn emitEvent) {
     store_ = std::make_unique<ConfigStore>(configDir);
     emitEvent_ = std::move(emitEvent);
     available_ = fs::exists("/sys/devices/platform/asus-nb-wmi");
+    loadConfig();
 
     if (available_) {
         pollSystemState();
@@ -102,7 +200,6 @@ void ZephyrusG14Module::initialize(const std::string &configDir, EventEmitFn emi
 }
 
 void ZephyrusG14Module::pollSystemState() {
-    // 1. Active thermal profile via asusctl v6 (parse only the "Active profile:" line)
     std::string prof = runCmd("asusctl profile get 2>/dev/null");
     std::istringstream piss(prof);
     std::string pline;
@@ -115,18 +212,15 @@ void ZephyrusG14Module::pollSystemState() {
         }
     }
 
-    // 2. Battery charge limit from sysfs
     std::string lim = readFileTrim("/sys/class/power_supply/BAT0/charge_control_end_threshold");
     if (!lim.empty()) {
         chargeLimit_ = std::clamp(std::atoi(lim.c_str()), 20, 100);
     }
 
-    // 3. GPU mode via supergfxctl (bounded timeout so a busy supergfxd never blocks rogd)
     std::string gpu = runCmd("timeout 2 supergfxctl -g 2>/dev/null");
     while (!gpu.empty() && (gpu.back() == '\n' || gpu.back() == '\r' || gpu.back() == ' ')) gpu.pop_back();
     if (!gpu.empty()) gpuMode_ = gpu;
 
-    // 4. White keyboard backlight level via asusctl leds get
     std::string led = runCmd("asusctl leds get 2>/dev/null");
     if (led.find("Off") != std::string::npos) backlightLevel_ = "off";
     else if (led.find("Low") != std::string::npos) backlightLevel_ = "low";
@@ -137,32 +231,123 @@ void ZephyrusG14Module::pollSystemState() {
 void ZephyrusG14Module::pollFanCurves() {
     std::string out = runCmd("asusctl fan-curve --mod-profile " + profileToAsusArg(profile_) + " 2>/dev/null");
     if (out.empty()) return;
+    std::lock_guard<std::mutex> lk(mtx_);
     parseBlock(out, "CPU", cpuCurve_);
     parseBlock(out, "GPU", gpuCurve_);
 }
 
 void ZephyrusG14Module::pollTelemetry() {
     std::error_code ec;
+    double cpuT = cpuTempC_, gpuT = gpuTempC_, pwr = powerW_;
+    int cpuRpm = cpuFanRpm_, gpuRpm = gpuFanRpm_;
+
     for (const auto &entry : fs::directory_iterator("/sys/class/hwmon", ec)) {
         std::string name = readFileTrim(entry.path() / "name");
         if (name == "k10temp") {
-            cpuTempC_ = readLongFile(entry.path() / "temp1_input") / 1000.0;
+            cpuT = readLongFile(entry.path() / "temp1_input") / 1000.0;
         } else if (name == "amdgpu") {
-            gpuTempC_ = readLongFile(entry.path() / "temp1_input") / 1000.0;
+            gpuT = readLongFile(entry.path() / "temp1_input") / 1000.0;
             double p = readLongFile(entry.path() / "power1_average");
-            if (p > 0.0) powerW_ = p / 1000000.0;
+            if (p > 0.0) pwr = p / 1000000.0;
         } else if (name == "asus") {
-            cpuFanRpm_ = static_cast<int>(readLongFile(entry.path() / "fan1_input"));
-            gpuFanRpm_ = static_cast<int>(readLongFile(entry.path() / "fan2_input"));
+            cpuRpm = static_cast<int>(readLongFile(entry.path() / "fan1_input"));
+            gpuRpm = static_cast<int>(readLongFile(entry.path() / "fan2_input"));
         }
     }
 
     std::string cap = readFileTrim("/sys/class/power_supply/BAT0/capacity");
-    if (!cap.empty()) batteryPct_ = std::clamp(std::atoi(cap.c_str()), 0, 100);
     std::string st = readFileTrim("/sys/class/power_supply/BAT0/status");
-    if (!st.empty()) batteryStatus_ = st;
     double batW = readLongFile("/sys/class/power_supply/BAT0/power_now") / 1000000.0;
-    if (batW > 0.1) powerW_ = batW;
+    if (batW > 0.1) pwr = batW;
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    cpuTempC_ = cpuT;
+    gpuTempC_ = gpuT;
+    cpuFanRpm_ = cpuRpm;
+    gpuFanRpm_ = gpuRpm;
+    powerW_ = pwr;
+    if (!cap.empty()) batteryPct_ = std::clamp(std::atoi(cap.c_str()), 0, 100);
+    if (!st.empty()) batteryStatus_ = st;
+}
+
+void ZephyrusG14Module::applyCurveToAsusctl(const std::string &asusProf, const std::string &fan,
+                                            bool enabled, const std::array<FanCurvePoint, 8> &pts) {
+    std::ostringstream oss;
+    for (size_t i = 0; i < 8; ++i) {
+        if (i > 0) oss << ",";
+        oss << pts[i].tempC << "c:" << pts[i].speedPct << "%";
+    }
+    std::string cmd = "asusctl fan-curve --mod-profile " + asusProf +
+                      " --fan " + fan +
+                      " --data '" + oss.str() + "'" +
+                      " --enable-fan-curve " + (enabled ? "true" : "false") +
+                      " >/dev/null 2>&1";
+    (void)system(cmd.c_str());
+}
+
+void ZephyrusG14Module::startCalibration() {
+    if (calibrating_.exchange(true)) return;
+    if (calibThread_.joinable()) calibThread_.join();
+
+    calibThread_ = std::thread([this]() {
+        std::string asusProf;
+        FanCurveState savedCpu, savedGpu;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            asusProf = profileToAsusArg(profile_);
+            savedCpu = cpuCurve_;
+            savedGpu = gpuCurve_;
+            calibStatus_ = "Step 1/2: Spinning fans down to 0% to measure minimum RPM...";
+        }
+        emitState();
+
+        // Step 1: 0% across all 8 points -> wait 4.5s -> sample minimum RPM
+        std::array<FanCurvePoint, 8> zeroPts{{{20,0},{30,0},{40,0},{50,0},{60,0},{70,0},{80,0},{98,0}}};
+        applyCurveToAsusctl(asusProf, "cpu", true, zeroPts);
+        applyCurveToAsusctl(asusProf, "gpu", true, zeroPts);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+        auto [minCpu, minGpu] = readLiveFanRpms();
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            calibStatus_ = "Step 2/2: Spinning fans to 100% to measure maximum RPM...";
+        }
+        emitState();
+
+        // Step 2: 100% across all 8 points -> wait 5.5s -> sample peak RPM
+        std::array<FanCurvePoint, 8> maxPts{{{20,100},{30,100},{40,100},{50,100},{60,100},{70,100},{80,100},{98,100}}};
+        applyCurveToAsusctl(asusProf, "cpu", true, maxPts);
+        applyCurveToAsusctl(asusProf, "gpu", true, maxPts);
+        int maxCpu = 0, maxGpu = 0;
+        for (int i = 0; i < 11; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            auto [r1, r2] = readLiveFanRpms();
+            if (r1 > maxCpu) maxCpu = r1;
+            if (r2 > maxGpu) maxGpu = r2;
+        }
+
+        // Step 3: Restore previous curves
+        applyCurveToAsusctl(asusProf, "cpu", savedCpu.enabled, savedCpu.points);
+        applyCurveToAsusctl(asusProf, "gpu", savedGpu.enabled, savedGpu.points);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            calib_.calibrated = true;
+            calib_.cpuMinRpm = minCpu;
+            calib_.cpuMaxRpm = std::max(maxCpu, 1000);
+            calib_.gpuMinRpm = minGpu;
+            calib_.gpuMaxRpm = std::max(maxGpu, 1000);
+            calibStatus_ = "Calibrated: CPU " + std::to_string(calib_.cpuMinRpm) + "-" +
+                           std::to_string(calib_.cpuMaxRpm) + " RPM | GPU " +
+                           std::to_string(calib_.gpuMinRpm) + "-" +
+                           std::to_string(calib_.gpuMaxRpm) + " RPM";
+            saveConfig();
+        }
+        calibrating_ = false;
+        pollFanCurves();
+        pollTelemetry();
+        emitState();
+    });
 }
 
 void ZephyrusG14Module::emitState() {
@@ -170,6 +355,12 @@ void ZephyrusG14Module::emitState() {
 }
 
 nlohmann::json ZephyrusG14Module::getStatus() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    nlohmann::json customPresets = nlohmann::json::object();
+    for (const auto &kv : customFanPresets_) {
+        customPresets[kv.first] = pointsToJson(kv.second);
+    }
+
     return {
         {"connected", available_},
         {"model", "ASUS ROG Zephyrus G14 (GA401IV)"},
@@ -184,6 +375,17 @@ nlohmann::json ZephyrusG14Module::getStatus() const {
         {"powerW", std::round(powerW_ * 10.0) / 10.0},
         {"batteryPct", batteryPct_},
         {"batteryStatus", batteryStatus_},
+        {"activeFanPreset", activeFanPreset_},
+        {"customFanPresets", customPresets},
+        {"fanCalibration", {
+            {"calibrated", calib_.calibrated},
+            {"calibrating", calibrating_.load()},
+            {"status", calibStatus_},
+            {"cpuMinRpm", calib_.cpuMinRpm},
+            {"cpuMaxRpm", calib_.cpuMaxRpm},
+            {"gpuMinRpm", calib_.gpuMinRpm},
+            {"gpuMaxRpm", calib_.gpuMaxRpm}
+        }},
         {"fanCurves", {
             {"cpu", curveToJson(cpuCurve_)},
             {"gpu", curveToJson(gpuCurve_)}
@@ -200,10 +402,22 @@ void ZephyrusG14Module::onTick() {
     if (++tickCounter_ < 4) return; // every 2 seconds
     tickCounter_ = 0;
 
-    double prevCpu = cpuTempC_;
-    int prevFan = cpuFanRpm_;
+    double prevCpu = 0.0;
+    int prevFan = 0;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        prevCpu = cpuTempC_;
+        prevFan = cpuFanRpm_;
+    }
     pollTelemetry();
-    if (std::fabs(cpuTempC_ - prevCpu) >= 1.0 || std::abs(cpuFanRpm_ - prevFan) >= 100) {
+    double curCpu = 0.0;
+    int curFan = 0;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        curCpu = cpuTempC_;
+        curFan = cpuFanRpm_;
+    }
+    if (calibrating_.load() || std::fabs(curCpu - prevCpu) >= 1.0 || std::abs(curFan - prevFan) >= 100) {
         emitState();
     }
 }
@@ -274,9 +488,96 @@ bool ZephyrusG14Module::handleRpc(const std::string &method,
         return true;
     }
 
+    if (method == "laptop.calibrateFans") {
+        startCalibration();
+        result = getStatus();
+        return true;
+    }
+
+    if (method == "laptop.applyFanPreset") {
+        std::string name = params.value("name", std::string());
+        std::string fan = params.value("fan", std::string("both"));
+        std::array<FanCurvePoint, 8> pts;
+        bool found = builtinFanPreset(name, pts);
+        if (!found) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = customFanPresets_.find(name);
+            if (it != customFanPresets_.end()) {
+                pts = it->second;
+                found = true;
+            }
+        }
+        if (!found) {
+            errCode = RPC_INVALID_PARAMS;
+            errMsg = "Unknown fan preset: " + name;
+            return true;
+        }
+
+        std::string asusProf = profileToAsusArg(profile_);
+        if (fan == "both" || fan == "cpu") applyCurveToAsusctl(asusProf, "cpu", true, pts);
+        if (fan == "both" || fan == "gpu") applyCurveToAsusctl(asusProf, "gpu", true, pts);
+
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            activeFanPreset_ = name;
+            saveConfig();
+        }
+        pollFanCurves();
+        emitState();
+        result = getStatus();
+        return true;
+    }
+
+    if (method == "laptop.saveFanPreset") {
+        std::string name = params.value("name", std::string());
+        if (name.empty() || name == "quiet" || name == "balanced" || name == "aggressive") {
+            errCode = RPC_INVALID_PARAMS;
+            errMsg = "Provide a non-empty custom preset name (cannot overwrite built-ins)";
+            return true;
+        }
+        std::array<FanCurvePoint, 8> pts;
+        if (!params.contains("points") || !jsonToPoints(params["points"], pts)) {
+            errCode = RPC_INVALID_PARAMS;
+            errMsg = "points must be an array of 8 [tempC, speedPct] pairs";
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            customFanPresets_[name] = pts;
+            activeFanPreset_ = name;
+            saveConfig();
+        }
+        std::string fan = params.value("fan", std::string("cpu"));
+        std::string asusProf = profileToAsusArg(profile_);
+        if (fan == "both" || fan == "cpu") applyCurveToAsusctl(asusProf, "cpu", true, pts);
+        if (fan == "both" || fan == "gpu") applyCurveToAsusctl(asusProf, "gpu", true, pts);
+        pollFanCurves();
+        emitState();
+        result = getStatus();
+        return true;
+    }
+
+    if (method == "laptop.deleteFanPreset") {
+        std::string name = params.value("name", std::string());
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            customFanPresets_.erase(name);
+            if (activeFanPreset_ == name) activeFanPreset_ = "balanced";
+            saveConfig();
+        }
+        emitState();
+        result = getStatus();
+        return true;
+    }
+
     if (method == "laptop.setFanCurve") {
         if (params.value("reset", false)) {
             (void)system("asusctl fan-curve --default >/dev/null 2>&1");
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                activeFanPreset_ = "balanced";
+                saveConfig();
+            }
             pollFanCurves();
             emitState();
             result = getStatus();
@@ -294,25 +595,25 @@ bool ZephyrusG14Module::handleRpc(const std::string &method,
         bool enabled = params.value("enabled", true);
 
         std::string dataStr = params.value("data", std::string());
-        if (dataStr.empty() && params.contains("points") && params["points"].is_array() && params["points"].size() == 8) {
-            std::ostringstream oss;
-            for (size_t i = 0; i < 8; ++i) {
-                const auto &pt = params["points"][i];
-                if (!pt.is_array() || pt.size() < 2) continue;
-                int t = std::clamp(pt[0].get<int>(), 20, 100);
-                int pct = std::clamp(pt[1].get<int>(), 0, 100);
-                if (i > 0) oss << ",";
-                oss << t << "c:" << pct << "%";
+        if (dataStr.empty() && params.contains("points")) {
+            std::array<FanCurvePoint, 8> pts;
+            if (jsonToPoints(params["points"], pts)) {
+                applyCurveToAsusctl(asusProf, fan, enabled, pts);
             }
-            dataStr = oss.str();
+        } else {
+            std::string cmd = "asusctl fan-curve --mod-profile " + asusProf +
+                              " --fan " + fan +
+                              " --enable-fan-curve " + (enabled ? "true" : "false");
+            if (!dataStr.empty()) cmd += " --data '" + dataStr + "'";
+            cmd += " >/dev/null 2>&1";
+            (void)system(cmd.c_str());
         }
 
-        std::string cmd = "asusctl fan-curve --mod-profile " + asusProf +
-                          " --fan " + fan +
-                          " --enable-fan-curve " + (enabled ? "true" : "false");
-        if (!dataStr.empty()) cmd += " --data '" + dataStr + "'";
-        cmd += " >/dev/null 2>&1";
-        (void)system(cmd.c_str());
+        if (params.contains("presetName") && params["presetName"].is_string()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            activeFanPreset_ = params["presetName"].get<std::string>();
+            saveConfig();
+        }
 
         pollFanCurves();
         emitState();

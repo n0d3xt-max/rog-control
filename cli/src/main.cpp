@@ -127,7 +127,9 @@ void printUsage() {
         << "  laptop gpu <integrated|hybrid>\n"
         << "  laptop backlight <off|low|med|high>   Set white keyboard backlight level\n"
         << "  laptop fan-curve <cpu|gpu> <on|off> [data]\n"
-        << "  laptop fan-curve reset                Reset fan curves to default\n";
+        << "  laptop fan-curve reset                Reset fan curves to default\n"
+        << "  laptop fan-preset <quiet|balanced|aggressive|<custom>>\n"
+        << "  laptop calibrate-fans                 Measure 0% min and 100% max fan RPM\n";
 }
 
 void printChakramHuman(const json &m) {
@@ -391,6 +393,12 @@ int main(int argc, char **argv) {
                 std::cerr << "Usage: rogctl laptop fan-curve <cpu|gpu> <on|off> [data] | reset\n";
                 return 1;
             }
+        } else if (args[1] == "fan-preset" && args.size() >= 3) {
+            method = "laptop.applyFanPreset";
+            params["name"] = args[2];
+            if (args.size() >= 4) params["fan"] = args[3];
+        } else if (args[1] == "calibrate-fans") {
+            method = "laptop.calibrateFans";
         } else {
             std::cerr << "Unknown laptop command: " << args[1] << "\n";
             return 1;

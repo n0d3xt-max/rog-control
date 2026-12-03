@@ -100,6 +100,9 @@ Flickable {
                 cpuFanRpm: l.cpuFanRpm || 0
                 gpuFanRpm: l.gpuFanRpm || 0
                 fanCurves: l.fanCurves || ({})
+                activeFanPreset: l.activeFanPreset || "balanced"
+                customFanPresets: l.customFanPresets || ({})
+                fanCalibration: l.fanCalibration || ({})
                 onApplyCurve: function(fan, enabled, points) {
                     daemon.call("laptop.setFanCurve", {
                         "profile": l.profile || "balanced",
@@ -108,6 +111,16 @@ Flickable {
                         "points": points
                     })
                 }
+                onApplyPreset: function(name, fan) {
+                    daemon.call("laptop.applyFanPreset", { "name": name, "fan": fan })
+                }
+                onSavePreset: function(name, fan, points) {
+                    daemon.call("laptop.saveFanPreset", { "name": name, "fan": fan, "points": points })
+                }
+                onDeletePreset: function(name) {
+                    daemon.call("laptop.deleteFanPreset", { "name": name })
+                }
+                onCalibrateRequested: daemon.call("laptop.calibrateFans", {})
                 onResetCurves: daemon.call("laptop.setFanCurve", { "reset": true })
             }
 

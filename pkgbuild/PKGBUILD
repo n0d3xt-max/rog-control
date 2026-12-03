@@ -1,6 +1,6 @@
 pkgname=rog-control
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Modular Linux control suite for ASUS ROG hardware (Clavis DAC, Chakram X, Zephyrus G14)"
 arch=('x86_64')
 url="https://github.com/n0d3x/rog-control"

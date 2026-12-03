@@ -15,8 +15,15 @@ RogSection {
     property int cpuFanRpm: 0
     property int gpuFanRpm: 0
     property var fanCurves: ({})
+    property string activeFanPreset: "balanced"
+    property var customFanPresets: ({})
+    property var fanCalibration: ({})
 
     signal applyCurve(string fan, bool enabled, var points)
+    signal applyPreset(string name, string fan)
+    signal savePreset(string name, string fan, var points)
+    signal deletePreset(string name)
+    signal calibrateRequested()
     signal resetCurves()
 
     property string selectedFan: "cpu" // "cpu" | "gpu"
@@ -28,6 +35,24 @@ RogSection {
     property int activeIdx: -1
     property bool dirty: false
     property bool showApplied: false
+
+    readonly property bool isCalibrating: Boolean(fanCalibration && fanCalibration.calibrating === true)
+    readonly property bool isCalibrated: Boolean(fanCalibration && fanCalibration.calibrated === true)
+    readonly property int minRpm: selectedFan === "cpu"
+        ? (fanCalibration && fanCalibration.cpuMinRpm !== undefined ? fanCalibration.cpuMinRpm : 0)
+        : (fanCalibration && fanCalibration.gpuMinRpm !== undefined ? fanCalibration.gpuMinRpm : 0)
+    readonly property int maxRpm: selectedFan === "cpu"
+        ? (fanCalibration && fanCalibration.cpuMaxRpm !== undefined ? fanCalibration.cpuMaxRpm : 6500)
+        : (fanCalibration && fanCalibration.gpuMaxRpm !== undefined ? fanCalibration.gpuMaxRpm : 6500)
+
+    function estRpm(pct) {
+        return Math.round(minRpm + (pct / 100.0) * (maxRpm - minRpm))
+    }
+
+    function customPresetNames() {
+        if (!customFanPresets) return []
+        return Object.keys(customFanPresets).sort()
+    }
 
     function syncFromBackend() {
         if (!fanCurves || dirty) return
@@ -59,44 +84,181 @@ RogSection {
         onTriggered: root.showApplied = false
     }
 
-    // Top control row: Fan selector + Live readout + Enable toggle
+    // 1. Default Built-In Presets (Quiet / Balanced / Aggressive)
     RogSettingRow {
-        label: root.selectedFan === "cpu"
-            ? qsTr("CPU Fan  (%1 °C · %2 RPM)").arg(root.cpuTempC.toFixed(1)).arg(root.cpuFanRpm)
-            : qsTr("GPU Fan  (%1 °C · %2 RPM)").arg(root.gpuTempC.toFixed(1)).arg(root.gpuFanRpm)
-        description: qsTr("Editing %1 profile curve").arg(root.activeProfile)
-
-        RowLayout {
-            spacing: 12
-            RogSegmented {
-                enabled: root.available
-                items: [
-                    { label: qsTr("CPU Fan"), value: "cpu" },
-                    { label: qsTr("GPU Fan"), value: "gpu" }
-                ]
-                currentValue: root.selectedFan
-                onSelected: function(v) { root.selectedFan = v }
+        label: qsTr("Fan Preset")
+        description: qsTr("Built-in default curves (not marked as custom)")
+        RogSegmented {
+            enabled: root.available && !root.isCalibrating
+            items: [
+                { label: qsTr("Quiet"), value: "quiet" },
+                { label: qsTr("Balanced"), value: "balanced" },
+                { label: qsTr("Aggressive"), value: "aggressive" }
+            ]
+            currentValue: root.activeFanPreset
+            onSelected: function(v) {
+                root.dirty = false
+                root.applyPreset(v, "both")
             }
-            Switch {
-                text: qsTr("Custom")
-                checked: root.curveEnabled
-                enabled: root.available
-                Material.accent: theme.accent
-                onToggled: {
-                    root.curveEnabled = checked
-                    root.dirty = true
+        }
+    }
+
+    // 2. Saved Custom Presets (if any) + Save New Custom Preset
+    RogSettingRow {
+        label: qsTr("Custom Presets")
+        description: qsTr("Save the current curve under your own name or switch to a saved one")
+
+        ColumnLayout {
+            spacing: 8
+
+            // Saved custom preset pills
+            Flow {
+                visible: root.customPresetNames().length > 0
+                spacing: 6
+                Layout.maximumWidth: 420
+
+                Repeater {
+                    model: root.customPresetNames()
+                    Rectangle {
+                        height: 28
+                        width: pillRow.implicitWidth + 14
+                        radius: 5
+                        color: root.activeFanPreset === modelData
+                            ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.2)
+                            : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.06)
+                        border.width: 1
+                        border.color: root.activeFanPreset === modelData
+                            ? theme.accent
+                            : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.14)
+
+                        RowLayout {
+                            id: pillRow
+                            anchors.centerIn: parent
+                            spacing: 6
+
+                            Label {
+                                text: modelData
+                                font.pixelSize: 12
+                                font.weight: root.activeFanPreset === modelData ? Font.DemiBold : Font.Normal
+                                color: root.activeFanPreset === modelData ? theme.accent : theme.foreground
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        root.dirty = false
+                                        root.applyPreset(modelData, "both")
+                                    }
+                                }
+                            }
+                            Label {
+                                text: "×"
+                                font.pixelSize: 13
+                                color: theme.muted
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.deletePreset(modelData)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Create & Save new named preset
+            RowLayout {
+                spacing: 8
+                Rectangle {
+                    width: 170
+                    height: 32
+                    radius: 5
+                    color: Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.75)
+                    border.width: 1
+                    border.color: presetNameInput.activeFocus ? theme.accent : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.14)
+
+                    TextInput {
+                        id: presetNameInput
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: theme.foreground
+                        font.pixelSize: 12
+                        selectByMouse: true
+                        enabled: root.available && !root.isCalibrating
+
+                        Label {
+                            anchors.fill: parent
+                            verticalAlignment: Text.AlignVCenter
+                            text: qsTr("Custom preset name...")
+                            color: theme.muted
+                            font.pixelSize: 12
+                            visible: presetNameInput.text.length === 0
+                        }
+                    }
+                }
+
+                RogButton {
+                    text: qsTr("Save Preset")
+                    enabled: root.available && !root.isCalibrating && presetNameInput.text.trim().length > 0
+                    onClicked: {
+                        var nm = presetNameInput.text.trim()
+                        root.dirty = false
+                        root.savePreset(nm, "both", root.points)
+                        presetNameInput.text = ""
+                        root.showApplied = true
+                        appliedTimer.restart()
+                    }
                 }
             }
         }
     }
 
-    // Interactive X/Y Curve Graph
+    // 3. Fan Calibration Row (0% min RPM & 100% max RPM)
+    RogSettingRow {
+        label: qsTr("Fan Calibration (0% – 100% RPM)")
+        description: root.isCalibrating
+            ? (root.fanCalibration.status || qsTr("Calibrating fans (~10s)..."))
+            : root.isCalibrated
+            ? qsTr("CPU: %1–%2 RPM  ·  GPU: %3–%4 RPM")
+                  .arg(root.fanCalibration.cpuMinRpm || 0)
+                  .arg(root.fanCalibration.cpuMaxRpm || 6500)
+                  .arg(root.fanCalibration.gpuMinRpm || 0)
+                  .arg(root.fanCalibration.gpuMaxRpm || 6500)
+            : qsTr("Not calibrated yet — spins fans to 0% and 100% (~10s) to measure real RPM limits")
+
+        RogButton {
+            text: root.isCalibrating ? qsTr("Calibrating...") : qsTr("Calibrate Fans")
+            enabled: root.available && !root.isCalibrating
+            onClicked: root.calibrateRequested()
+        }
+    }
+
+    // 4. Fan Selector + Live Readout
+    RogSettingRow {
+        label: root.selectedFan === "cpu"
+            ? qsTr("CPU Fan  (%1 °C · %2 RPM)").arg(root.cpuTempC.toFixed(1)).arg(root.cpuFanRpm)
+            : qsTr("GPU Fan  (%1 °C · %2 RPM)").arg(root.gpuTempC.toFixed(1)).arg(root.gpuFanRpm)
+        description: qsTr("Active preset: %1  ·  Profile: %2").arg(root.activeFanPreset).arg(root.activeProfile)
+
+        RogSegmented {
+            enabled: root.available && !root.isCalibrating
+            items: [
+                { label: qsTr("CPU Fan"), value: "cpu" },
+                { label: qsTr("GPU Fan"), value: "gpu" }
+            ]
+            currentValue: root.selectedFan
+            onSelected: function(v) { root.selectedFan = v }
+        }
+    }
+
+    // 5. Interactive X/Y Curve Graph
     Item {
         id: graphWrap
         Layout.fillWidth: true
         implicitHeight: 276
 
-        readonly property real padL: 48
+        readonly property real padL: 52
         readonly property real padR: 22
         readonly property real padT: 20
         readonly property real padB: 36
@@ -136,7 +298,6 @@ RogSection {
                 var plotW = graphWrap.plotW
                 var plotH = graphWrap.plotH
 
-                // Plot background
                 ctx.fillStyle = Qt.rgba(theme.background.r, theme.background.g, theme.background.b, 0.55)
                 ctx.fillRect(padL, padT, plotW, plotH)
 
@@ -187,7 +348,7 @@ RogSection {
                     ctx.setLineDash([])
                 }
 
-                // Curve area fill
+                // Curve area fill & polyline
                 if (root.points.length === 8) {
                     ctx.beginPath()
                     ctx.moveTo(graphWrap.tempToX(root.points[0][0]), padT + plotH)
@@ -196,10 +357,9 @@ RogSection {
                     }
                     ctx.lineTo(graphWrap.tempToX(root.points[7][0]), padT + plotH)
                     ctx.closePath()
-                    ctx.fillStyle = Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, root.curveEnabled ? 0.16 : 0.07)
+                    ctx.fillStyle = Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.16)
                     ctx.fill()
 
-                    // Curve polyline
                     ctx.beginPath()
                     for (var j = 0; j < 8; ++j) {
                         var px = graphWrap.tempToX(root.points[j][0])
@@ -207,7 +367,7 @@ RogSection {
                         if (j === 0) ctx.moveTo(px, py)
                         else ctx.lineTo(px, py)
                     }
-                    ctx.strokeStyle = root.curveEnabled ? theme.accent : theme.muted
+                    ctx.strokeStyle = theme.accent
                     ctx.lineWidth = 2.2
                     ctx.stroke()
                 }
@@ -233,13 +393,13 @@ RogSection {
                     width: (root.activeIdx === index || ptMouse.containsMouse) ? 14 : 11
                     height: width
                     radius: width / 2
-                    color: root.curveEnabled ? theme.accent : theme.muted
+                    color: theme.accent
                     border.width: 2
                     border.color: theme.background
                     Behavior on width { NumberAnimation { duration: 90 } }
                 }
 
-                // Floating coordinate badge on hover/drag
+                // Floating coordinate + calibrated RPM badge on hover/drag
                 Rectangle {
                     visible: root.activeIdx === index || ptMouse.containsMouse
                     anchors.bottom: parent.top
@@ -255,7 +415,9 @@ RogSection {
                     Label {
                         id: badgeLbl
                         anchors.centerIn: parent
-                        text: handle.ptTemp + "°C · " + handle.ptSpeed + "%"
+                        text: root.isCalibrated
+                            ? (handle.ptTemp + "°C · " + handle.ptSpeed + "% (~" + root.estRpm(handle.ptSpeed) + " RPM)")
+                            : (handle.ptTemp + "°C · " + handle.ptSpeed + "%")
                         font.pixelSize: 11
                         font.family: "monospace"
                         color: theme.foreground
@@ -265,7 +427,7 @@ RogSection {
                 MouseArea {
                     id: ptMouse
                     anchors.fill: parent
-                    enabled: root.available
+                    enabled: root.available && !root.isCalibrating
                     hoverEnabled: true
                     preventStealing: true
                     cursorShape: Qt.PointingHandCursor
@@ -278,7 +440,6 @@ RogSection {
                         var newT = graphWrap.xToTemp(pos.x)
                         var newS = graphWrap.yToSpeed(pos.y)
 
-                        // Keep X temperatures strictly monotonic across the 8 points
                         var minAllowed = (index > 0) ? (root.points[index - 1][0] + 1) : 20
                         var maxAllowed = (index < 7) ? (root.points[index + 1][0] - 1) : 100
                         newT = Math.max(minAllowed, Math.min(maxAllowed, newT))
@@ -295,48 +456,18 @@ RogSection {
         }
     }
 
-    // Bottom action bar: Quick presets + Reset + Apply
+    // 6. Bottom action bar: Reset Default + Apply Curve
     RogSettingRow {
         divider: false
-        label: root.showApplied ? qsTr("Fan curve applied") : qsTr("Presets & Apply")
-        description: qsTr("Writes the 8-point curve to asusd for the active profile")
+        label: root.showApplied ? qsTr("Fan curve applied") : qsTr("Apply Changes")
+        description: qsTr("Applies edited curve points directly to %1 fan").arg(root.selectedFan.toUpperCase())
 
         RowLayout {
             spacing: 8
 
             RogButton {
-                text: qsTr("Quiet")
-                enabled: root.available
-                onClicked: {
-                    root.points = [[30,0],[45,10],[55,20],[65,30],[75,45],[85,60],[92,75],[98,90]]
-                    root.curveEnabled = true
-                    root.dirty = true
-                    canvas.requestPaint()
-                }
-            }
-            RogButton {
-                text: qsTr("Balanced")
-                enabled: root.available
-                onClicked: {
-                    root.points = [[30,0],[45,15],[55,30],[65,45],[75,60],[85,75],[92,90],[98,100]]
-                    root.curveEnabled = true
-                    root.dirty = true
-                    canvas.requestPaint()
-                }
-            }
-            RogButton {
-                text: qsTr("Aggressive")
-                enabled: root.available
-                onClicked: {
-                    root.points = [[30,20],[42,35],[52,50],[62,65],[72,80],[82,92],[90,100],[98,100]]
-                    root.curveEnabled = true
-                    root.dirty = true
-                    canvas.requestPaint()
-                }
-            }
-            RogButton {
                 text: qsTr("Reset Default")
-                enabled: root.available
+                enabled: root.available && !root.isCalibrating
                 onClicked: {
                     root.dirty = false
                     root.resetCurves()
@@ -345,10 +476,10 @@ RogSection {
             RogButton {
                 text: qsTr("Apply Curve")
                 primary: true
-                enabled: root.available
+                enabled: root.available && !root.isCalibrating
                 onClicked: {
                     root.dirty = false
-                    root.applyCurve(root.selectedFan, root.curveEnabled, root.points)
+                    root.applyCurve(root.selectedFan, true, root.points)
                     root.showApplied = true
                     appliedTimer.restart()
                 }
