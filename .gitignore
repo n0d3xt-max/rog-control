@@ -1,4 +1,5 @@
 *.o
+*.d
 savitech/audioeng.dll
 savitech/audioeng.dll.so
 savitech/savitech_worker.exe.so

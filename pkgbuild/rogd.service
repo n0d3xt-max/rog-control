@@ -8,6 +8,7 @@ Type=simple
 ExecStart=/usr/bin/rogd
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=5
 Environment=QT_FORCE_STDERR_LOGGING=1
 
 [Install]

@@ -1,5 +1,5 @@
 CXX      ?= g++
-CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -I../common
+CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -MMD -MP -I../common
 LDFLAGS  ?= -ludev -lpthread
 
 SRCS := \
@@ -16,6 +16,7 @@ SRCS := \
 	src/modules/zephyrus_g14_module.cpp
 
 OBJS := $(SRCS:.cpp=.o)
+DEPS := $(SRCS:.cpp=.d)
 TARGET := rogd
 
 all: $(TARGET)
@@ -26,7 +27,9 @@ $(TARGET): $(OBJS)
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+-include $(DEPS)
+
 clean:
-	rm -f $(OBJS) $(TARGET)
+	rm -f $(OBJS) $(DEPS) $(TARGET)
 
 .PHONY: all clean
