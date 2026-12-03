@@ -277,12 +277,24 @@ void ZephyrusG14Module::applyCurveToAsusctl(const std::string &asusProf, const s
         if (i > 0) oss << ",";
         oss << pts[i].tempC << "c:" << pts[i].speedPct << "%";
     }
-    std::string cmd = "asusctl fan-curve --mod-profile " + asusProf +
-                      " --fan " + fan +
-                      " --data '" + oss.str() + "'" +
-                      " --enable-fan-curve " + (enabled ? "true" : "false") +
-                      " >/dev/null 2>&1";
-    (void)system(cmd.c_str());
+    // asusctl v6 requires --data and --enable-fan-curve(s) as separate invocations
+    // so the kernel hwmon asus_custom_fan_curve pwm*_enable actually flips to 1.
+    std::string cmdData = "asusctl fan-curve --mod-profile " + asusProf +
+                          " --fan " + fan +
+                          " --data '" + oss.str() + "' >/dev/null 2>&1";
+    (void)system(cmdData.c_str());
+
+    std::string cmdEnable = "asusctl fan-curve --mod-profile " + asusProf +
+                            " --fan " + fan +
+                            " --enable-fan-curve " + (enabled ? "true" : "false") +
+                            " >/dev/null 2>&1";
+    (void)system(cmdEnable.c_str());
+
+    if (enabled) {
+        std::string cmdAll = "asusctl fan-curve --mod-profile " + asusProf +
+                             " --enable-fan-curves true >/dev/null 2>&1";
+        (void)system(cmdAll.c_str());
+    }
 }
 
 void ZephyrusG14Module::startCalibration() {
@@ -290,6 +302,9 @@ void ZephyrusG14Module::startCalibration() {
     if (calibThread_.joinable()) calibThread_.join();
 
     calibThread_ = std::thread([this]() {
+        pollSystemState();
+        pollFanCurves();
+
         std::string asusProf;
         FanCurveState savedCpu, savedGpu;
         {
@@ -297,38 +312,56 @@ void ZephyrusG14Module::startCalibration() {
             asusProf = profileToAsusArg(profile_);
             savedCpu = cpuCurve_;
             savedGpu = gpuCurve_;
-            calibStatus_ = "Step 1/2: Spinning fans down to 0% to measure minimum RPM...";
+            calibStatus_ = "Step 1/2: Spinning fans down to 0% (~7s)...";
         }
         emitState();
 
-        // Step 1: 0% across all 8 points -> wait 4.5s -> sample minimum RPM
+        // Step 1: 0% across all 8 points -> wait 7s -> sample minimum RPM
         std::array<FanCurvePoint, 8> zeroPts{{{20,0},{30,0},{40,0},{50,0},{60,0},{70,0},{80,0},{98,0}}};
         applyCurveToAsusctl(asusProf, "cpu", true, zeroPts);
         applyCurveToAsusctl(asusProf, "gpu", true, zeroPts);
-        std::this_thread::sleep_for(std::chrono::milliseconds(4500));
-        auto [minCpu, minGpu] = readLiveFanRpms();
+        int minCpu = 99999, minGpu = 99999;
+        for (int i = 0; i < 14; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            pollTelemetry();
+            auto [r1, r2] = readLiveFanRpms();
+            if (i >= 8) { // measure settled low RPM in the last 3 seconds
+                if (r1 < minCpu) minCpu = r1;
+                if (r2 < minGpu) minGpu = r2;
+            }
+            emitState();
+        }
+        if (minCpu == 99999) minCpu = 0;
+        if (minGpu == 99999) minGpu = 0;
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            calibStatus_ = "Step 2/2: Spinning fans to 100% to measure maximum RPM...";
+            calibStatus_ = "Step 2/2: Spinning fans to 100% (~8s)...";
         }
         emitState();
 
-        // Step 2: 100% across all 8 points -> wait 5.5s -> sample peak RPM
+        // Step 2: 100% across all 8 points -> wait 8s -> sample peak RPM
         std::array<FanCurvePoint, 8> maxPts{{{20,100},{30,100},{40,100},{50,100},{60,100},{70,100},{80,100},{98,100}}};
         applyCurveToAsusctl(asusProf, "cpu", true, maxPts);
         applyCurveToAsusctl(asusProf, "gpu", true, maxPts);
         int maxCpu = 0, maxGpu = 0;
-        for (int i = 0; i < 11; ++i) {
+        for (int i = 0; i < 16; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            pollTelemetry();
             auto [r1, r2] = readLiveFanRpms();
             if (r1 > maxCpu) maxCpu = r1;
             if (r2 > maxGpu) maxGpu = r2;
+            emitState();
         }
 
         // Step 3: Restore previous curves
         applyCurveToAsusctl(asusProf, "cpu", savedCpu.enabled, savedCpu.points);
         applyCurveToAsusctl(asusProf, "gpu", savedGpu.enabled, savedGpu.points);
+        if (!savedCpu.enabled && !savedGpu.enabled) {
+            std::string cmdOff = "asusctl fan-curve --mod-profile " + asusProf +
+                                 " --enable-fan-curves false >/dev/null 2>&1";
+            (void)system(cmdOff.c_str());
+        }
 
         {
             std::lock_guard<std::mutex> lk(mtx_);
