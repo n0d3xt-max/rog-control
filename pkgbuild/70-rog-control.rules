@@ -1,0 +1,20 @@
+# ASUS ROG Control Suite (rog-control) — non-root uaccess rules for rogd user service
+# Allows the active local user session to access HIDRAW & USB nodes without root.
+
+# ASUS ROG Clavis USB-C DAC (0B05:195B / 0B05:19A8)
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="195b", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="19a8", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="195b", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="19a8", MODE="0660", TAG+="uaccess"
+
+# ASUS ROG Chakram X Tri-Mode Mouse (Wired 1A18, 2.4G RF 1A1A, BLE 1A1C)
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1a18", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1a1a", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1a1c", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1a18", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1a1a", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="*:0B05:1A1C.*", MODE="0660", TAG+="uaccess"
+
+# ASUS ROG Zephyrus G14 (GA401IV) N-Key Keyboard/Aura HID (0B05:1866)
+KERNEL=="hidraw*", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1866", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b05", ATTR{idProduct}=="1866", MODE="0660", TAG+="uaccess"

@@ -1,0 +1,12 @@
+*.o
+savitech/audioeng.dll
+savitech/audioeng.dll.so
+savitech/savitech_worker.exe.so
+savitech/savitech_live
+savitech/x86_64-unix/
+daemon/rogd
+cli/rogctl
+gui/build/
+pkgbuild/pkg/
+pkgbuild/src/
+pkgbuild/*.pkg.tar.*

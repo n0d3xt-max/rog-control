@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ROG Control
+Comment=Modular control suite for ASUS ROG Clavis DAC, Chakram X Mouse, and Zephyrus G14
+Exec=rog-control
+Icon=rog-control
+Terminal=false
+Categories=Settings;HardwareSettings;AudioVideo;
+Keywords=ASUS;ROG;Clavis;Chakram;Zephyrus;DAC;Mouse;Aura;RGB;
+StartupNotify=true

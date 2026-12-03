@@ -1,0 +1,14 @@
+[Unit]
+Description=ASUS ROG Hardware Control Daemon (rogd)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/rogd
+Restart=on-failure
+RestartSec=2
+Environment=QT_FORCE_STDERR_LOGGING=1
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,46 @@
+pkgname=rog-control
+pkgver=0.1.0
+pkgrel=3
+pkgdesc="Modular Linux control suite for ASUS ROG hardware (Clavis DAC, Chakram X, Zephyrus G14)"
+arch=('x86_64')
+url="https://github.com/n0d3x/rog-control"
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'systemd-libs' 'libpulse' 'pipewire' 'wine')
+optdepends=(
+    'asusctl: Zephyrus G14 thermal profiles, fan curves, and keyboard Aura RGB'
+    'supergfxctl: Zephyrus G14 GPU mode switching'
+    'noise-suppression-for-voice: PipeWire RNNoise LADSPA mic noise cancellation'
+)
+makedepends=('base-devel' 'nlohmann-json' 'wine')
+options=('!strip' '!debug')
+source=()
+
+build() {
+    local root="${startdir}/.."
+    make -C "${root}/savitech" -j"$(nproc)"
+    make -C "${root}/daemon" -j"$(nproc)"
+    make -C "${root}/cli" -j"$(nproc)"
+    mkdir -p "${root}/gui/build"
+    cd "${root}/gui/build"
+    qmake6 "${root}/gui/rog-control.pro"
+    make -j"$(nproc)"
+}
+
+package() {
+    local root="${startdir}/.."
+
+    install -Dm755 "${root}/daemon/rogd" "${pkgdir}/usr/bin/rogd"
+    install -Dm755 "${root}/cli/rogctl" "${pkgdir}/usr/bin/rogctl"
+    install -Dm755 "${root}/gui/build/rog-control" "${pkgdir}/usr/bin/rog-control"
+
+    install -Dm755 "${root}/savitech/savitech_live" "${pkgdir}/usr/lib/rog-control/savitech/savitech_live"
+    install -Dm755 "${root}/savitech/savitech_worker.exe.so" "${pkgdir}/usr/lib/rog-control/savitech/savitech_worker.exe.so"
+    install -Dm644 "${root}/savitech/audioeng.dll" "${pkgdir}/usr/lib/rog-control/savitech/audioeng.dll"
+    install -Dm755 "${root}/savitech/x86_64-unix/audioeng.dll.so" "${pkgdir}/usr/lib/rog-control/savitech/x86_64-unix/audioeng.dll.so"
+
+    install -Dm644 "${startdir}/rogd.service" "${pkgdir}/usr/lib/systemd/user/rogd.service"
+    install -Dm644 "${startdir}/70-rog-control.rules" "${pkgdir}/usr/lib/udev/rules.d/70-rog-control.rules"
+    install -Dm644 "${startdir}/rog-control.desktop" "${pkgdir}/usr/share/applications/rog-control.desktop"
+    install -Dm644 "${startdir}/rog-control.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/rog-control.svg"
+    install -Dm644 "${root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

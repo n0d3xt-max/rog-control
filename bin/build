@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+make -C "$ROOT/savitech" -j"$(nproc)"
+make -C "$ROOT/daemon" -j"$(nproc)"
+make -C "$ROOT/cli" -j"$(nproc)"
+
+mkdir -p "$ROOT/gui/build"
+cd "$ROOT/gui/build"
+qmake6 "$ROOT/gui/rog-control.pro"
+make -j"$(nproc)"
+
+echo "Built savitech, rogd, rogctl, and gui/build/rog-control"

@@ -1,0 +1,17 @@
+<RCC>
+    <qresource prefix="/">
+        <file>Main.qml</file>
+        <file>RogSection.qml</file>
+        <file>RogSettingRow.qml</file>
+        <file>RogButton.qml</file>
+        <file>RogSegmented.qml</file>
+        <file>RogSliderRow.qml</file>
+        <file>RogLightingPanel.qml</file>
+        <file>RogFanCurveEditor.qml</file>
+        <file>ClavisPage.qml</file>
+        <file>ChakramXPage.qml</file>
+        <file>ZephyrusPage.qml</file>
+        <file>AuraSyncPage.qml</file>
+        <file>ShortcutOverlay.qml</file>
+    </qresource>
+</RCC>
