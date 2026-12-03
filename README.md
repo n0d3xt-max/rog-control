@@ -93,6 +93,10 @@ rogctl laptop fan-curve cpu on "30c:0%,45c:15%,55c:30%,65c:45%,75c:60%,85c:75%,9
 rogctl aura sync on && rogctl aura set static "#FF0040" 100
 ```
 
+## Adding New Peripherals
+
+Want to add support for another ASUS ROG mouse, keyboard, headset, DAC, or laptop? See the complete [Module Development & Integration Guide](docs/MODULE_DEVELOPMENT.md) covering `IDeviceModule`, `udev` rules, HIDRAW framing, JSON-RPC 2.0, `rogctl`, and Qt 6 Quick UI integration.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
